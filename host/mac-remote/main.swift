@@ -4,7 +4,7 @@ import Carbon
 
 if CommandLine.arguments.contains("--permission-status") {print(AXIsProcessTrusted() ? "Accessibility: enabled":"Accessibility: needs approval");exit(0)}
 
-if CommandLine.arguments.contains("--self-test") {gestureSelfTest();menuConnectionSelfTest();feedbackSelfTest();bluetoothControlSelfTest();focusSelfTest();exit(0)}
+if CommandLine.arguments.contains("--self-test") {gestureSelfTest();menuConnectionSelfTest();feedbackSelfTest();bluetoothControlSelfTest();focusSelfTest();dictationSelfTest();exit(0)}
 
 if let i=CommandLine.arguments.firstIndex(of:"--bluetooth-probe"),CommandLine.arguments.count>i+1 {bluetoothProbe(seconds:Double(CommandLine.arguments[i+1]) ?? 30)}
 if CommandLine.arguments.contains("--bluetooth") {UserDefaults.standard.set(true,forKey:"wireless")}
@@ -15,10 +15,13 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var toggle:NSButton!, scope:NSPopUpButton!
     var restoreControl=UserDefaults.standard.bool(forKey:"controlEnabled")
     var feedback=EmoteFeedback()
-    var timer:Timer?, machine=Gestures(), inFlight=false, enabled=false, keysDown=false
+    var timer:Timer?, machine=Gestures(), inFlight=false, enabled=false
+    var dictation=DictationSession()
+    var dictating:Bool {dictation.active}
+    var escapeMonitor:Any?,localEscapeMonitor:Any?
+    var shortcutPulses=0,qaStatus:NSTextField?
     var lastReply=Date.distantPast, rtt=0.0, connected=false
     var messages:[String]=[], target:Field?, ready:Field?, candidate:String?, changed=Date.distantPast, until=Date.distantPast
-    var heldPID:pid_t?
     let session=URLSession(configuration:.ephemeral)
     var statusItem:NSStatusItem!,statusMenu:NSMenu!,menuHeader:RemoteHeader!,controlItem:NSMenuItem!
     var displayedConnection:RemoteConnection?
@@ -110,7 +113,7 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.dataTask(with:r){_,_,_ in}.resume()
     }
     func accept(_ p:[String:Any],path:String){
-        if inputPath != path {release();machine=Gestures();ready=nil;target=nil;inputPath=path;log("Connected over \(path).")}
+        if inputPath != path {finishDictation();machine=Gestures();ready=nil;target=nil;inputPath=path;log("Connected over \(path).")}
         connected=true;lastReply=Date()
         if restoreControl && AXIsProcessTrusted() {
             // Resume the same previously enabled scope after an app update.
@@ -168,6 +171,13 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scroll.documentView=pad;scroll.translatesAutoresizingMaskIntoConstraints=false;stack.addArrangedSubview(scroll)
         NSLayoutConstraint.activate([scroll.widthAnchor.constraint(equalTo:stack.widthAnchor),scroll.heightAnchor.constraint(equalToConstant:155)])
         history=NSTextField(wrappingLabelWithString:"Gesture events will appear here.");history.font = .monospacedSystemFont(ofSize:11,weight:.regular);stack.addArrangedSubview(history)
+        if CommandLine.arguments.contains("--qa-dictation") {
+            let row=NSStackView();row.orientation = .horizontal;row.spacing=12
+            let start=NSButton(title:"Test hold in 2 seconds",target:self,action:#selector(qaBegin));row.addArrangedSubview(start)
+            let stop=NSButton(title:"Release test hold in 2 seconds",target:self,action:#selector(qaEnd));row.addArrangedSubview(stop)
+            stack.addArrangedSubview(row)
+            qaStatus=NSTextField(labelWithString:"Ready for dictation test");stack.addArrangedSubview(qaStatus!)
+        }
         let menu=NSMenu();let appMenu=NSMenu();let reveal=NSMenuItem(title:"Show Ditto Menu",action:#selector(showMenu),keyEquivalent:"m");reveal.keyEquivalentModifierMask=[.command,.shift];reveal.target=self;appMenu.addItem(reveal);appMenu.addItem(withTitle:"Quit Scout Remote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q");let item=NSMenuItem();item.submenu=appMenu;menu.addItem(item)
         let edit=NSMenu();edit.addItem(withTitle:"Undo",action:Selector(("undo:")),keyEquivalent:"z");edit.addItem(withTitle:"Cut",action:#selector(NSText.cut(_:)),keyEquivalent:"x");edit.addItem(withTitle:"Copy",action:#selector(NSText.copy(_:)),keyEquivalent:"c");edit.addItem(withTitle:"Paste",action:#selector(NSText.paste(_:)),keyEquivalent:"v");edit.addItem(withTitle:"Select All",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a");let editItem=NSMenuItem(title:"Edit",action:nil,keyEquivalent:"");editItem.submenu=edit;menu.addItem(editItem);NSApp.mainMenu=menu
         if let icon=NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? ""){NSApp.applicationIconImage=icon}
@@ -184,7 +194,21 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !UserDefaults.standard.bool(forKey:"hasOpened") || !AXIsProcessTrusted(){showWindow();window.makeFirstResponder(pad)}
         UserDefaults.standard.set(true,forKey:"hasOpened")
         timer=Timer(timeInterval:0.04,repeats:true){[weak self] _ in self?.tick()};RunLoop.main.add(timer!,forMode:.common)
+        // Escape already cancels Flow; forget ownership so releasing Ditto
+        // cannot toggle a canceled session back on. Do not consume the key.
+        escapeMonitor=NSEvent.addGlobalMonitorForEvents(matching:.keyDown){[weak self] event in
+            if event.keyCode==53{self?.dictation.cancel()}
+        }
+        localEscapeMonitor=NSEvent.addLocalMonitorForEvents(matching:.keyDown){[weak self] event in
+            if event.keyCode==53{self?.dictation.cancel()};return event
+        }
     }
+    @objc func qaBegin(){
+        // The test action also clears modifier state left by a failed test run.
+        modifier(58,.maskControl,false);modifier(59,[],false)
+        DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in self?.perform(.begin)}
+    }
+    @objc func qaEnd(){DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in self?.perform(.end)}}
     func log(_ text:String) {messages.append(text);messages=Array(messages.suffix(5));history.stringValue=messages.joined(separator:"\n")}
     @objc func permission() {
         let options=[kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
@@ -193,7 +217,7 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         note.stringValue="Enable Ditto Remote (previously Scout Remote) in macOS Accessibility, then return and enable keyboard control."
     }
     @objc func toggleControl() {
-        release();target=nil;ready=nil;machine=Gestures();restoreControl=false
+        cancelDictation();target=nil;ready=nil;machine=Gestures();restoreControl=false
         enabled=toggle.state == .on && AXIsProcessTrusted() && connected
         UserDefaults.standard.set(enabled,forKey:"controlEnabled")
         if !enabled {toggle.state = .off;note.stringValue=AXIsProcessTrusted() ? "Gesture test only. Connect the device before enabling keys.":"macOS Accessibility permission is required to send keys. Use Allow Accessibility."}
@@ -204,13 +228,17 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let front=NSWorkspace.shared.frontmostApplication?.processIdentifier
         return front==field.pid && (scope.indexOfSelectedItem==1 || field.pid==ProcessInfo.processInfo.processIdentifier)
     }
+    func finishDictation(){dictation.finish(now:ProcessInfo.processInfo.systemUptime)}
+    func cancelDictation(){if dictation.cancel(){key(53)}}
     func modifier(_ code:CGKeyCode,_ flags:CGEventFlags,_ down:Bool) {
-        guard let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down) else {return}
-        e.type = .flagsChanged;e.flags=flags;e.post(tap:.cghidEventTap)
+        guard let event=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down) else{return}
+        event.type = .flagsChanged;event.flags=flags;event.post(tap:.cghidEventTap)
     }
-    func release() {
-        if keysDown {modifier(58,.maskControl,false);modifier(59,[],false);keysDown=false}
-        heldPID=nil
+    func shortcut(){
+        modifier(59,.maskControl,true);modifier(58,[.maskControl,.maskAlternate],true)
+        key(49,[.maskControl,.maskAlternate])
+        modifier(58,.maskControl,false);modifier(59,[],false)
+        shortcutPulses+=1
     }
     func key(_ code:CGKeyCode,_ flags:CGEventFlags=[]) {
         for down in [true,false] {let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down);e?.flags=flags;e?.post(tap:.cghidEventTap)}
@@ -218,8 +246,7 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func perform(_ action:Gesture) {
         log("\(enabled ? "Control":"Test") · \(action.rawValue)")
         if action == .end {
-            let wasDown=keysDown;release()
-            if wasDown {until=Date().addingTimeInterval(15);candidate=nil;changed=Date();if !machine.suppressed{feedback.append("end")}}
+            finishDictation()
             return
         }
         guard enabled && AXIsProcessTrusted() else {return}
@@ -232,31 +259,45 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Never take ownership of modifiers already held by the physical keyboard.
             guard !CGEventSource.keyState(.combinedSessionState,key:58), !CGEventSource.keyState(.combinedSessionState,key:59) else {log("Ignored: Control or Option is already held.");return}
             feedback.cancel()
-            target=focus.field;heldPID=focus.pid;ready=nil;candidate=nil;until = .distantPast
-            modifier(59,.maskControl,true);modifier(58,[.maskControl,.maskAlternate],true);keysDown=true
+            guard dictation.begin(now:ProcessInfo.processInfo.systemUptime) else{return}
+            target=focus.field;ready=nil;candidate=nil;until = .distantPast
+            shortcut()
             note.stringValue="Dictating… release Ditto to finish."
             log(focus.field?.value == nil ? "Shortcut active · editor text unavailable for Undo.":"Shortcut active · editor text available for Undo.")
         } else if action == .enter {
             // Return is an ordinary keyboard command, independent of whether
             // Flow just inserted text or the previous transcript was undone.
-            guard !keysDown else {return}
+            guard !dictating else {return}
             key(36);feedback.append("enter");note.stringValue="Enter sent.";log("Enter sent.")
             ready=nil;target=nil;until = .distantPast
         } else if action == .undo {
-            guard !keysDown, let field=focus.field, allowed(field), let ready=ready, same(ready,field), let expected=ready.value, expected==field.value else {log("Ignored: no unchanged completed insertion in this field.");return}
+            guard !dictating, let field=focus.field, allowed(field), let ready=ready, same(ready,field), let expected=ready.value, expected==field.value else {log("Ignored: no unchanged completed insertion in this field.");return}
             key(6,.maskCommand);feedback.append("undo");note.stringValue="Undo sent. The focused app controls its undo grouping."
             self.ready=nil;target=nil;until = .distantPast
         }
     }
     func tick() {
+        if let qa=qaStatus {
+            let held=[58,59,49].filter{CGEventSource.keyState(.combinedSessionState,key:CGKeyCode($0))}
+            qa.stringValue="\(dictating ? "Recording":"Idle") · held keys: \(held) · shortcut pulses: \(shortcutPulses)"
+        }
         if Date().timeIntervalSince(lastReply)>0.35 {
-            if connected {release();machine=Gestures();ready=nil;target=nil;log("Device input stale: held keys released.")}
+            if connected {finishDictation();machine=Gestures();ready=nil;target=nil;log("Device input stale: finishing dictation.")}
             connected=false;refreshMenu()
         }
-        if keysDown && heldFocusChanged(heldPID,currentPID:NSWorkspace.shared.frontmostApplication?.processIdentifier,secure:IsSecureEventInputEnabled()) {
-            release();_=machine.cancel();target=nil;ready=nil;log("Focus changed: recording keys released.")
+        if dictating && IsSecureEventInputEnabled() {
+            cancelDictation();_=machine.cancel();target=nil;ready=nil;log("Secure input: dictation canceled.")
         }
-        if !keysDown && Date()<until, let original=target {
+        if dictation.takeFinish(now:ProcessInfo.processInfo.systemUptime) {
+            // Capture the destination at release: switching apps while speaking
+            // is supported, and guarded Undo must follow the actual insertion.
+            target=focusedField();ready=nil;candidate=nil;changed=Date()
+            shortcut();until=Date().addingTimeInterval(15)
+            note.stringValue="Dictation finished. Double-tap Ditto for Enter."
+            if !machine.suppressed{feedback.append("end")}
+            log("Dictation finished.")
+        }
+        if !dictating && Date()<until, let original=target {
             if let field=focusedField(), same(original,field), allowed(field), let current=field.value, let before=original.value {
                 if current != before {
                     if candidate != current {candidate=current;changed=Date()}
@@ -268,14 +309,14 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
             nextAudioAttempt=Date().addingTimeInterval(5);audioOutputReady=ditto_audio_start()==0
         }
         microphoneStatus?.stringValue=wireless ? String(cString:ditto_audio_status()):"Wireless microphone off · use Ditto USB input"
-        let want=enabled && connected && wireless && bluetooth.audioReady && audioOutputReady && (keysDown || Date()<audioTail)
+        let want=enabled && connected && wireless && bluetooth.audioReady && audioOutputReady && (dictating || Date()<audioTail)
         if want && !audioWanted{ditto_audio_reset()};audioWanted=want
-        if connected && wireless {bluetooth.send(dictating:keysDown,client:feedback.client,event:inputPath=="Bluetooth" ? feedback.next():nil,audio:want)}
+        if connected && wireless {bluetooth.send(dictating:dictating,client:feedback.client,event:inputPath=="Bluetooth" ? feedback.next():nil,audio:want)}
         if connected && inputPath=="USB"{updateBattery()}
         guard !CommandLine.arguments.contains("--bluetooth-only"),!inFlight else {return};inFlight=true
         var request=URLRequest(url:URL(string:"http://127.0.0.1:8781/action")!);request.httpMethod="POST";request.timeoutInterval=0.3;request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         var arguments:[String:Any]=["after":machine.sequence]
-        if inputPath != "Bluetooth" {arguments["dictating"]=keysDown;if let event=feedback.next(){arguments["feedback"]=event}}
+        if inputPath != "Bluetooth" {arguments["dictating"]=dictating;if let event=feedback.next(){arguments["feedback"]=event}}
         request.httpBody=try! JSONSerialization.data(withJSONObject:["tool":"input.remote","arguments":arguments])
         let began=Date()
         session.dataTask(with:request){[weak self] data,response,error in
@@ -299,7 +340,7 @@ final class Remote: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showWindow();return true
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
-    func applicationWillTerminate(_ notification:Notification) {release();timer?.invalidate();session.invalidateAndCancel();bluetooth.stop();ditto_audio_stop();bridgeProcess?.terminate()}
+    func applicationWillTerminate(_ notification:Notification) {cancelDictation();timer?.invalidate();session.invalidateAndCancel();bluetooth.stop();ditto_audio_stop();bridgeProcess?.terminate();if let m=escapeMonitor{NSEvent.removeMonitor(m)};if let m=localEscapeMonitor{NSEvent.removeMonitor(m)}}
 }
 let app=NSApplication.shared
 if let i=CommandLine.arguments.firstIndex(of:"--qa-appearance"),CommandLine.arguments.count>i+1 {

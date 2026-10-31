@@ -148,6 +148,7 @@ void board_tone();
 void board_sensor_tick();
 void board_motion_stall_request();
 void board_clock_write(int64_t epoch);
+bool sync_clock(int64_t epoch_ms,const char* timezone);
 
 void board_touch_tick();
 void board_touch_start();

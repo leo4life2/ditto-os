@@ -2,8 +2,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 namespace BleControl {
 constexpr size_t Size=44;
+// A separate clock message never changes the microphone/dictation lease.
+constexpr size_t ClockSize=16;
+struct Clock {uint16_t sequence=0;int64_t epoch_ms=0;int32_t utc_offset=0;};
+inline bool decodeClock(const uint8_t* p,size_t n,Clock& c) {
+ if(n!=ClockSize || p[0]!=3 || p[1]!=0)return false;
+ uint64_t epoch=0;uint32_t offset=0;
+ for(int i=0;i<8;i++)epoch|=uint64_t(p[4+i])<<(8*i);
+ for(int i=0;i<4;i++)offset|=uint32_t(p[12+i])<<(8*i);
+ c.sequence=uint16_t(p[2])|(uint16_t(p[3])<<8);
+ c.epoch_ms=int64_t(epoch);c.utc_offset=int32_t(offset);
+ return c.sequence && epoch>=1577836800000ULL && epoch<=4102444800000ULL &&
+        c.utc_offset>=-50400 && c.utc_offset<=50400;
+}
+inline void timezone(int32_t offset,char (&out)[32]) {
+ // POSIX TZ uses the opposite sign from seconds east of UTC.
+ int v=offset<0?-offset:offset;
+ snprintf(out,sizeof(out),"UTC%c%d:%02d:%02d",offset<0?'+':'-',v/3600,(v/60)%60,v%60);
+}
 struct Command {bool dictating=false,audio=false;uint32_t sequence=0;char client[37]={};const char* kind=nullptr;};
 inline bool decode(const uint8_t* p,size_t n,Command& c) {
  if(n!=Size||(p[0]!=1&&p[0]!=2)||p[1]>(p[0]==1?1:3)||p[2]>3||p[3]!=0)return false;

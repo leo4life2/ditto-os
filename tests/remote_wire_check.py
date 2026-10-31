@@ -12,7 +12,9 @@ prefix=r'''
 #include <cstring>
 #include <cassert>
 #include <cstdio>
+#include <ctime>
 #include "remote_input.h"
+uint16_t ble_remote_clock_sequence(){return 1729;}
 struct V{float x=0,y=0,z=0;};
 struct {struct {bool down=false;int x=100,y=100;}touch;
  bool sleeping=false,usb_connected=true;int battery_percent=72;int64_t motion_sim_until_us=0;
@@ -56,6 +58,7 @@ precondition(actions.count==7 && actions[1] == [.enter])
 for i in [0,2,3,4,5,6]{precondition(actions[i].isEmpty)}
 precondition(packets[0]["battery"] as? Int == 72 && packets[6]["battery"] as? Int == -1)
 precondition(packets[0]["linear"] as? [Double] == [-1.25,0.5,0.125])
+precondition(packets[0]["clock_capable"] as? Bool == true && packets[0]["clock_valid"] as? Bool == true && packets[0]["clock_sequence"] as? UInt16 == 1729)
 let edges=packets[1]["edges"] as! [[Double]]
 precondition(edges[0]==[1,1010000,100,100,1,0,0])
 precondition(edges[3]==[4,1065000,100,100,0,0,0])

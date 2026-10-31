@@ -9,7 +9,36 @@ func decodeRemotePacket(_ data:Data,after:UInt32)->[String:Any]? {
     let us=Double(u(0,8)),seq=UInt32(u(8,4)),flags=b[12]
     var edges:[[Double]]=[]
     for i in 0..<Int(b[13]) {let o=28+i*16,f=b[o+12];edges.append([Double(u(o,4)),max(0,us-Double(u(o+4,4))),signed(o+8),signed(o+10),f&1 != 0 ? 1:0,f&2 != 0 ? 1:0,f&4 != 0 ? 1:0])}
-    return ["us":us,"seq":NSNumber(value:seq),"down":flags&1 != 0,"sleeping":flags&2 != 0,"simulated":flags&4 != 0,"motion_valid":flags&8 != 0,"x":signed(16),"y":signed(18),"linear":[signed(20)/4096,signed(22)/4096,signed(24)/4096],"edges":edges,"overflow":seq>=after && seq-after>4,"battery":b[14]==255 ? -1:Int(b[14])]
+    return ["us":us,"seq":NSNumber(value:seq),"down":flags&1 != 0,"sleeping":flags&2 != 0,"simulated":flags&4 != 0,"motion_valid":flags&8 != 0,"x":signed(16),"y":signed(18),"linear":[signed(20)/4096,signed(22)/4096,signed(24)/4096],"edges":edges,"overflow":seq>=after && seq-after>4,"battery":b[14]==255 ? -1:Int(b[14]),"clock_capable":flags&32 != 0,"clock_valid":flags&64 != 0,"clock_sequence":UInt16(u(26,2))]
+}
+struct RemoteClock {
+    var capable=false,valid=false
+    var sequence:UInt16=0,pending:UInt16=0,confirmed=0
+    var sentUptime = -Double.infinity,sentEpoch=0.0,sentOffset=0
+    mutating func observe(_ packet:[String:Any]) {
+        capable=packet["clock_capable"] as? Bool ?? false
+        valid=packet["clock_valid"] as? Bool ?? false
+        let ack=packet["clock_sequence"] as? UInt16 ?? 0
+        if pending != 0 && ack==pending {pending=0;confirmed+=1}
+        if sentUptime == -Double.infinity {sequence=ack}
+    }
+    mutating func frame(now:Date,uptime:Double,offset:Int,busy:Bool)->Data? {
+        guard capable,!busy,(-50400...50400).contains(offset) else{return nil}
+        let epoch=now.timeIntervalSince1970
+        guard epoch>=1577836800,epoch<=4102444800 else{return nil}
+        let age=uptime-sentUptime
+        // Monotonic deadlines still work when the Mac's wall clock changes.
+        guard age>=3 else{return nil}
+        guard pending != 0 || !valid || age>=60 || offset != sentOffset || abs(epoch-(sentEpoch+age))>2 else{return nil}
+        sequence = sequence==UInt16.max ? 1:sequence+1;pending=sequence
+        sentUptime=uptime;sentEpoch=epoch;sentOffset=offset
+        var b=[UInt8](repeating:0,count:16);b[0]=3
+        for i in 0..<2{b[2+i]=UInt8(truncatingIfNeeded:sequence >> (8*i))}
+        let ms=UInt64(epoch*1000),tz=UInt32(bitPattern:Int32(offset))
+        for i in 0..<8{b[4+i]=UInt8(truncatingIfNeeded:ms >> (8*i))}
+        for i in 0..<4{b[12+i]=UInt8(truncatingIfNeeded:tz >> (8*i))}
+        return Data(b)
+    }
 }
 func encodeRemoteControl(dictating:Bool,client:String,event:[String:Any]?,audio:Bool=false)->Data {
     var b=[UInt8](repeating:0,count:44);b[0]=audio ? 2:1;b[1]=(dictating ? 1:0)|(audio ? 2:0)
@@ -31,6 +60,8 @@ final class BluetoothLink:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate
     var receive:((Data)->Void)?,changed:((String)->Void)?,acknowledged:((UInt32)->Void)?
     var wanted=false,ready=false,savedAttempted=false,writing=false
     var pendingSequence:UInt32=0,lastWrite=Date.distantPast,lastPacket=Date.distantPast
+    var lastWriteUptime = -Double.infinity
+    var clock=RemoteClock()
     var deadline:DispatchWorkItem?,watchdog:Timer?
     func diagnostic(_ text:String){if CommandLine.arguments.contains("--bluetooth-probe"){changed?(text)}}
     func start(){
@@ -38,12 +69,12 @@ final class BluetoothLink:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate
         changed?(CBCentralManager.authorization == .notDetermined ? "Bluetooth permission needed":"Connecting Bluetooth…")
         if watchdog==nil {watchdog=Timer(timeInterval:0.15,repeats:true){[weak self] _ in
             guard let s=self,s.wanted,let p=s.peripheral,p.state == .connected else{return}
-            if (s.ready && Date().timeIntervalSince(s.lastPacket)>1.5) || (s.writing && Date().timeIntervalSince(s.lastWrite)>0.8){s.diagnostic("Watchdog: packet age \(Date().timeIntervalSince(s.lastPacket)), write pending \(s.writing)");s.central?.cancelPeripheralConnection(p)}
+            if (s.ready && Date().timeIntervalSince(s.lastPacket)>1.5) || (s.writing && ProcessInfo.processInfo.systemUptime-s.lastWriteUptime>0.8){s.diagnostic("Watchdog: packet age \(Date().timeIntervalSince(s.lastPacket)), write pending \(s.writing)");s.central?.cancelPeripheralConnection(p)}
         };RunLoop.main.add(watchdog!,forMode:.common)}
         if let c=central{connect(c)}else{central=CBCentralManager(delegate:self,queue:.main)}
     }
     func stop(){wanted=false;deadline?.cancel();watchdog?.invalidate();watchdog=nil;central?.stopScan();reset();if let p=peripheral{central?.cancelPeripheralConnection(p)};changed?("Bluetooth off")}
-    func reset(){audioReady=false;audioCharacteristic=nil;lastAudioSubscribe = .distantPast;protectedInput=false;audioSubscribePending=false;ready=false;writing=false;pendingSequence=0;characteristic=nil;controlCharacteristic=nil;lastPacket = .distantPast}
+    func reset(){audioReady=false;audioCharacteristic=nil;lastAudioSubscribe = .distantPast;protectedInput=false;audioSubscribePending=false;ready=false;writing=false;pendingSequence=0;clock=RemoteClock();characteristic=nil;controlCharacteristic=nil;lastPacket = .distantPast}
     func centralManagerDidUpdateState(_ central:CBCentralManager){
         switch central.state {case .poweredOn:if wanted{connect(central)}
         case .unauthorized:reset();changed?("Bluetooth permission needed")
@@ -121,15 +152,20 @@ final class BluetoothLink:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate
     func peripheral(_ peripheral:CBPeripheral,didUpdateValueFor characteristic:CBCharacteristic,error:Error?){
         if let error=error {changed?("Bluetooth: \(error.localizedDescription)");return}
         if wanted,characteristic.uuid==Self.audio,let d=characteristic.value{receivedAudio?(d);return}
-        guard wanted,characteristic.uuid==Self.input,let d=characteristic.value,decodeRemotePacket(d,after:0) != nil else{return}
+        guard wanted,characteristic.uuid==Self.input,let d=characteristic.value,let packet=decodeRemotePacket(d,after:0) else{return}
+        clock.observe(packet)
         lastPacket=Date()
         protectedInput=true;advanceSetup()
         if ready{receive?(d)}
     }
     func send(dictating:Bool,client:String,event:[String:Any]?,audio:Bool=false){
-        guard ready,!writing,Date().timeIntervalSince(lastWrite)>=0.1,let p=peripheral,let ch=controlCharacteristic else{return}
+        guard ready,!writing,ProcessInfo.processInfo.systemUptime-lastWriteUptime>=0.1,let p=peripheral,let ch=controlCharacteristic else{return}
         pendingSequence=event?["seq"] as? UInt32 ?? 0;writing=true;lastWrite=Date()
-        p.writeValue(encodeRemoteControl(dictating:dictating,client:client,event:event,audio:audio),for:ch,type:.withResponse)
+        lastWriteUptime=ProcessInfo.processInfo.systemUptime
+        let now=Date()
+        let time=clock.frame(now:now,uptime:ProcessInfo.processInfo.systemUptime,
+                             offset:TimeZone.autoupdatingCurrent.secondsFromGMT(for:now),busy:dictating || audio || event != nil)
+        p.writeValue(time ?? encodeRemoteControl(dictating:dictating,client:client,event:event,audio:audio),for:ch,type:.withResponse)
     }
     func peripheral(_ peripheral:CBPeripheral,didWriteValueFor characteristic:CBCharacteristic,error:Error?){
         guard characteristic.uuid==Self.control,writing else{return}

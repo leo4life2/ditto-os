@@ -1,4 +1,20 @@
-# Wireless microphone and battery diagnostics — September 25, 2026
+# Current deployed state — October 30, 2026
+
+**Firmware 0.11.59 / Mac helper 0.3.2** are installed. The helper lives at `/Applications/Ditto Remote.app`, retaining its identity and settings. BlackHole is installed and wireless microphone routing is working; the old installer-pending notes below are historical.
+
+The recovery investigation captured the actual fault: firmware 0.11.56 was running normally with Bluetooth's saved enabled preference false (`startup_result=6`). Earlier startup/crash recovery wrote that preference off permanently. Version 0.11.59 separates the user's preference from temporary failures, retries advertising on the host task, and schedules bounded 30/60/120-second startup retries. Intentional reboots do not count as startup crashes. A healthy interval clears the retry budget. Repeated genuine startup crashes eventually stop retries until cold power-on or explicit retry, preserving USB recovery and avoiding a rapid crash loop.
+
+All 27 hardware recovery cases passed, including 10 disconnects, three injected advertising failures, three intentional reboots, two delayed startup recoveries and three sleep/wake cycles. A three-minute connected soak stayed healthy. Bluetooth clock updates were received, the clock matched Mac time within one second, and radio recovery preserved the sleeping display. Native recovery, production advertising fault injection, clock, audio-buffer and journal regressions pass. See [full measurements and limitations](test-results/ble-robustness-0.11.59/RESULTS.md). This is bounded qualification, not a multi-day soak or battery-life measurement.
+
+The helper's Control–Option–Space pulses are balanced on each dictation edge, so no modifiers stay down while talking. App changes no longer stop dictation. Live testing exercised an app switch and Mission Control shortcut; physical four-finger trackpad gestures were not mechanically exercised. Cloud AI conversation remains deferred. A full battery discharge cycle and electrical power measurement remain unfinished.
+
+---
+
+## Historical state — September 25, 2026
+
+These notes describe the earlier release and pending work at that date; use the current deployed state above for operational decisions.
+
+### Wireless microphone and battery diagnostics — September 25, 2026
 
 Current flashed firmware: **0.11.56**. Mac helper **0.3.0** adds the Bluetooth microphone receiver and native Battery Report. The encrypted microphone stream, persistent minute logs, and automatic USB archival are implemented. The renderer, character artwork and physics are unchanged.
 

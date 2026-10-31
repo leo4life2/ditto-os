@@ -1055,7 +1055,9 @@ size_t board_remote_packet(uint8_t* out,size_t size) {
   put(0,now);put(8,h.sequence);
   out[12]=(state.touch.down?1:0)|(state.sleeping?2:0)|
       (((h.simulated&&state.touch.down)||now<state.motion_sim_until_us)?4:0)|
-      ((state.motion.valid && now-state.motion.time_us<150000)?8:0)|(state.usb_connected?16:0);
+      ((state.motion.valid && now-state.motion.time_us<150000)?8:0)|(state.usb_connected?16:0)|32|
+      (time(nullptr)>=1577836800?64:0);
+  const uint16_t clock_sequence=ble_remote_clock_sequence();put(26,clock_sequence);
   unsigned n=std::min<uint32_t>(4,h.sequence);out[13]=n;out[14]=state.battery_percent<0?255:state.battery_percent;out[15]=1;
   int16_t x=state.touch.x,y=state.touch.y;put(16,x);put(18,y);
   float values[]={state.motion.linear.x,state.motion.linear.y,state.motion.linear.z};

@@ -21,13 +21,15 @@ This is the public engineering source for the project previously named **Scout O
 
 ## Status
 
-Source baseline: **firmware 0.11.56 / macOS helper 0.3.0**. This is an experimental personal project, not a finished consumer OS.
+Current deployed versions: **firmware 0.11.59 / macOS helper 0.3.2** (October 30, 2026). This is an experimental personal project, not a finished consumer OS.
 
-USB dictation has been exercised on real hardware. Version 0.11.56 fixes corrupted USB samples under the helper/Bluetooth workload by keeping the Bluetooth controller and host on core 0 and USB on core 1. Native repeated captures returned to the clean baseline; fresh human transcription confirmation remains pending.
+USB and wireless dictation are implemented, including encrypted BLE microphone audio routed through BlackHole into Wispr Flow. The helper uses brief hands-free shortcut pulses, so holding the device to talk does not hold Mac modifier keys or prevent app/Spaces changes. USB audio remains isolated from radio timing on its own core; microphone gain/filtering are unchanged.
 
-Bluetooth controls and encoded microphone packets have been tested. Complete wireless microphone routing through BlackHole into Wispr Flow, physical unplug testing, and a full battery discharge cycle remain unfinished. A cloud language model / live voice agent has **not** been connected. The voice adapter and local action interface are provided for that future work.
+Version 0.11.59 fixes a confirmed permanent saved-disabled Bluetooth state following temporary startup faults. It adds host-task advertising retries, bounded delayed startup recovery, diagnostics and explicit USB fault-injection tests. All 27 hardware recovery cases passed: ten disconnects, three advertising-failure runs, three reboots, delayed startup recovery, sleep/wake and clock maintenance. Bluetooth reconnect testing used the existing bond without manual re-pairing. This is bounded qualification, not a multi-day soak.
 
-Animation targets 30 FPS; measured rates depend on workload. Recent combined audio/Bluetooth intervals were around **28 FPS**, so this is not a blanket claim of sustained 30 FPS with headroom.
+Animation targets 30 FPS; measured rates depend on workload. The normal wireless dictation run measured **27.65 FPS** and the awake baseline measured **29.82 FPS**; a deliberately heavy wireless-audio/motion/USB-polling stress run measured **25.61 FPS**. There is no blanket claim of sustained 30 FPS with headroom.
+
+A full battery discharge cycle and electrical power measurements remain unfinished. A cloud language model / live voice agent has **not** been connected. The voice adapter and local action interface support that future work. See the [recovery report](docs/reliability-0.11.59.md) and [current engineering status](WORK-STATUS.md) for evidence and limits.
 
 ## Build the firmware
 

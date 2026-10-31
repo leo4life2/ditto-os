@@ -34,6 +34,7 @@ SemaphoreHandle_t state_mutex, ui_mutex;
 static nvs_handle_t settings;
 static std::atomic<bool> settings_pending{false};
 static char pending_timezone[96]{}; // guarded by state_mutex
+static SemaphoreHandle_t clock_mutex;
 static std::atomic<bool> wifi_desired{false}, scanning{false};
 static std::atomic<int64_t> reconnect_at{0};
 static std::atomic<int> reconnect_delay{1};
@@ -283,6 +284,9 @@ static cJSON *status() {
                           heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   cJSON_AddNumberToObject(o, "uptime_s", esp_timer_get_time() / 1e6);
   cJSON_AddNumberToObject(o, "epoch", time(nullptr));
+  time_t clock_now=time(nullptr);struct tm local={};localtime_r(&clock_now,&local);
+  char clock_text[48];strftime(clock_text,sizeof(clock_text),"%Y-%m-%d %H:%M:%S %z",&local);
+  cJSON_AddStringToObject(o,"local_time",clock_text);
   cJSON_AddStringToObject(o, "draft_ssid", s.wifi_draft_ssid);
   cJSON_AddNumberToObject(o, "password_length", strlen(s.wifi_password));
   cJSON_AddNumberToObject(o, "network_count", s.network_count);
@@ -310,6 +314,23 @@ static void feedback(Screen screen, const char *text, int clip = Avatar::Yes,
 // Flash operations disable cache/USB service briefly. Apply controls immediately
 // in RAM, then persist between recordings so a mute/volume change stays clean.
 static void save() {settings_pending.store(true);}
+bool sync_clock(int64_t epoch_ms,const char* tz) {
+  if(epoch_ms<1577836800000LL || epoch_ms>4102444800000LL || (tz && strlen(tz)>95))return false;
+  xSemaphoreTake(clock_mutex,portMAX_DELAY);
+  timeval tv={};tv.tv_sec=epoch_ms/1000;tv.tv_usec=(epoch_ms%1000)*1000;
+  if(settimeofday(&tv,nullptr)!=0){xSemaphoreGive(clock_mutex);return false;}
+  board_clock_write(tv.tv_sec);
+  const char* current=getenv("TZ");
+  bool changed=tz && (!current || strcmp(tz,current));
+  if(changed){setenv("TZ",tz,1);tzset();}
+  xSemaphoreTake(state_mutex,portMAX_DELAY);
+  if(changed){snprintf(pending_timezone,sizeof(pending_timezone),"%s",tz);save();}
+  state.bridge=true;state.revision++;
+  xSemaphoreGive(state_mutex);
+  xSemaphoreGive(clock_mutex);
+  // Deliberately do not notify_state(): clock maintenance must not wake Ditto.
+  return true;
+}
 static void flush_settings() {
   if(!settings_pending.exchange(false))return;
   State s = snapshot();
@@ -509,6 +530,10 @@ void dispatch(cJSON *r) {
       reply(id,false,"after must be an unsigned integer");return;
     }
     reply(id,true,nullptr,power_log_read(seq?uint32_t(seq->valuedouble):0,8));return;
+  }
+  if (!strcmp(tool,"debug.bluetooth.fault")) {
+    bool accepted=ble_remote_test_fault(str(a,"kind"));
+    reply(id,accepted,accepted?nullptr:"Unknown fault or microphone busy");return;
   }
   if (!strcmp(tool,"bluetooth.start")) {
     ble_remote_init();reply(id,ble_remote_available(),ble_remote_available()?nullptr:"Bluetooth starting or unavailable; check status");return;
@@ -734,21 +759,9 @@ void dispatch(cJSON *r) {
       reply(id, false, "Invalid time or timezone");
       return;
     }
-    timeval tv = {};
-    tv.tv_sec = (time_t)t->valuedouble;
-    settimeofday(&tv, nullptr);
-    board_clock_write(tv.tv_sec);
-    if (tz) {
-      setenv("TZ", tz, 1);
-      tzset();
-      xSemaphoreTake(state_mutex,portMAX_DELAY);
-      snprintf(pending_timezone,sizeof(pending_timezone),"%s",tz);
-      xSemaphoreGive(state_mutex);save();
+    if(!sync_clock(int64_t(t->valuedouble*1000),tz)){
+      reply(id,false,"Clock update failed");return;
     }
-    xSemaphoreTake(state_mutex, portMAX_DELAY);
-    state.bridge = true;
-    state.revision++;
-    xSemaphoreGive(state_mutex);
   } else if (!strcmp(tool, "app.open") || !strcmp(tool, "app.home")) {
     const char *name = !strcmp(tool, "app.home") ? "home" : str(a, "name");
     int app = -1;
@@ -1031,6 +1044,8 @@ static void housekeeping(void *) {
   }
 }
 void services_init() {
+  clock_mutex=xSemaphoreCreateMutex();
+  ESP_ERROR_CHECK(clock_mutex?ESP_OK:ESP_ERR_NO_MEM);
   esp_err_t e = nvs_flash_init();
   if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     ESP_ERROR_CHECK(nvs_flash_erase());

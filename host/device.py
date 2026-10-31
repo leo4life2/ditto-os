@@ -128,7 +128,7 @@ class Device:
     def sync_clock(self):
         offset=int(datetime.datetime.now().astimezone().utcoffset().total_seconds())
         sign='-' if offset>=0 else '+';h,m=divmod(abs(offset)//60,60)
-        return self.call('clock.sync',{'epoch':time.time(),'timezone':f'UTC{sign}{h}:{m:02d}'})
+        return self.call('clock.sync',{'epoch':time.time(),'timezone':f'UTC{sign}{h}:{m:02d}:{abs(offset)%60:02d}'})
 
     def close(self):
         self.closed=True;self.thread.join(timeout=.3);self.serial.close()

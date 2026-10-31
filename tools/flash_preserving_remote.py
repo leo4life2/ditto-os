@@ -13,17 +13,17 @@ seal=verify();version=seal['version']
 out=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else ROOT/('test-results/flash-'+version)
 out.mkdir(parents=True,exist_ok=True)
 s=json.load(urllib.request.urlopen('http://127.0.0.1:8781/status'))
-assert not s['usb_recording'] and not s['touch_down'],'Device is in use; defer flash.'
+assert not s['usb_recording'] and not s['touch_down'] and not s.get('remote_dictating') and not s.get('bluetooth_audio_active'),'Device is in use; defer flash.'
 processes=subprocess.check_output(['ps','-axo','pid=,command='],text=True).splitlines()
-helper_path=str(Path(os.environ.get('DITTO_APP_PATH','/Applications/Ditto Remote.app'))/'Contents/MacOS/ScoutRemote')
+helper_paths=[str(Path('/Applications/Ditto Remote.app/Contents/MacOS/ScoutRemote')),str(ROOT.parents[2]/'outputs/scout-remote/Scout Remote.app/Contents/MacOS/ScoutRemote')]
 helpers=[]
 for process in processes:
  parts=process.strip().split(None,1)
- if len(parts)==2 and (parts[1]==helper_path or parts[1].startswith(helper_path+' ')):
+ if len(parts)==2 and any(parts[1]==path or parts[1].startswith(path+' ') for path in helper_paths):
   helpers.append(int(parts[0]))
 assert len(helpers)<=1,helpers
 bridge=int(subprocess.check_output(['lsof','-t','-iTCP:8781','-sTCP:LISTEN'],text=True).strip())
-bcmd=subprocess.check_output(['ps','-p',str(bridge),'-o','command='],text=True).strip();assert bcmd.endswith(' host/bridge.py')
+bcmd=subprocess.check_output(['ps','-p',str(bridge),'-o','command='],text=True).strip();assert bcmd.endswith(('/host/bridge.py',' host/bridge.py'))
 for helper in helpers:os.kill(helper,signal.SIGSTOP)
 try:
  os.kill(bridge,signal.SIGTERM);time.sleep(.4)
@@ -40,8 +40,12 @@ try:
  verify();(out/'build-identity.json').write_text(json.dumps({'version':version,'artifacts':seal['artifacts']},indent=2)+'\n')
  print('Flash/readback verified:',version,flush=True)
 finally:
- with (out/'bridge.log').open('a') as log:
-  p=subprocess.Popen([sys.executable,'host/bridge.py'],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
- time.sleep(.5)
  for helper in helpers:os.kill(helper,signal.SIGCONT)
- print('Bridge restarted:',p.pid,'; existing helper resumed.',flush=True)
+ if helpers:
+  # The app owns this child. Let it restart its bundled bridge instead of
+  # leaving an orphan process that races the next app launch for the port.
+  print('Existing helper resumed; its USB bridge will restart automatically.',flush=True)
+ else:
+  with (out/'bridge.log').open('a') as log:
+   p=subprocess.Popen([sys.executable,'host/bridge.py'],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+  print('Standalone bridge restarted:',p.pid,flush=True)
